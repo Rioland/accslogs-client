@@ -11,6 +11,7 @@ import {
   Ticket,
   RotateCcw,
   Smartphone,
+  Boxes,
   User,
   LogOut,
   LucideIcon,
@@ -99,6 +100,13 @@ export default function Sidebar({ activeKey, onChange, items }: SidebarProps) {
         label: "SMS Verify",
         icon: Smartphone,
         path: "/dashboard/text-verify",
+        badge: "NEW",
+      },
+      {
+        key: "bulk-accounts",
+        label: "Bulk Accounts",
+        icon: Boxes,
+        path: "/dashboard/bulk-accounts",
         badge: "NEW",
       },
       {
