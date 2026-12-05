@@ -54,14 +54,14 @@ const BulkAccountsSection: React.FC = () => {
             <div className="mt-8 flex flex-wrap items-center gap-4">
               <Link
                 href="/bulk-accounts"
-                className="inline-flex items-center gap-2 rounded-full bg-[#194572] px-6 py-3 font-medium text-white transition hover:bg-[#123a5f]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#194572] px-6 py-3 font-medium text-white transition hover:bg-[#123a5f] sm:w-auto"
               >
                 See how it works
                 <ArrowRight className="h-4 w-4" />
               </Link>
               <Link
                 href="/dashboard/bulk-accounts"
-                className="inline-flex items-center gap-2 rounded-full border border-[#194572]/30 bg-white px-6 py-3 font-medium text-[#194572] transition hover:border-[#F87D1F]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-full border border-[#194572]/30 bg-white px-6 py-3 font-medium text-[#194572] transition hover:border-[#F87D1F] sm:w-auto"
               >
                 Browse bulk accounts
               </Link>

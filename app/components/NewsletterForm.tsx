@@ -6,15 +6,17 @@ export default function NewsletterForm() {
         Stay updated with our latest offers and news
       </p>
 
-      <form className="flex max-w-sm">
+      {/* min-w-0 lets the field shrink: without it the input's default width
+          pushed the whole footer past the screen on 360px phones. */}
+      <form className="flex w-full max-w-sm">
         <input
           type="email"
           placeholder="Enter Your Email..."
-          className="flex-1 border border-gray-300 rounded-l-md px-4 py-2 text-sm focus:outline-none"
+          className="min-w-0 flex-1 border border-gray-300 rounded-l-md px-4 py-2 text-base sm:text-sm focus:outline-none"
         />
         <button
           type="submit"
-          className="bg-[#F87D1F] hover:bg-[#e06b10] text-white px-4 py-2 rounded-r-md text-sm transition-colors"
+          className="shrink-0 bg-[#F87D1F] hover:bg-[#e06b10] text-white px-4 py-2 rounded-r-md text-sm transition-colors"
         >
           Subscribe
         </button>

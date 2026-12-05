@@ -188,14 +188,14 @@ export default function BulkAccountsLanding() {
             <div className="mt-9 flex flex-wrap items-center gap-4">
               <Link
                 href={BUY_HREF}
-                className="inline-flex items-center gap-2 rounded-full bg-[#F87D1F] px-7 py-3.5 font-semibold text-white shadow-lg transition hover:bg-[#e06b10]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#F87D1F] px-7 py-3.5 font-semibold text-white shadow-lg transition hover:bg-[#e06b10] sm:w-auto"
               >
                 Browse bulk accounts
                 <ArrowRight className="h-4 w-4" />
               </Link>
               <Link
                 href="#how-it-works"
-                className="rounded-full border border-white/40 px-7 py-3.5 font-semibold text-white transition hover:bg-white hover:text-[#194572]"
+                className="w-full rounded-full border border-white/40 px-7 py-3.5 text-center font-semibold text-white transition hover:bg-white hover:text-[#194572] sm:w-auto"
               >
                 How it works
               </Link>
@@ -429,14 +429,14 @@ export default function BulkAccountsLanding() {
               <div className="mt-8 flex flex-wrap items-center justify-center gap-4">
                 <Link
                   href={BUY_HREF}
-                  className="inline-flex items-center gap-2 rounded-full bg-[#F87D1F] px-7 py-3.5 font-semibold text-white shadow-lg transition hover:bg-[#e06b10]"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#F87D1F] px-7 py-3.5 font-semibold text-white shadow-lg transition hover:bg-[#e06b10] sm:w-auto"
                 >
                   Open Bulk Accounts
                   <ArrowRight className="h-4 w-4" />
                 </Link>
                 <Link
                   href="/signup"
-                  className="rounded-full border border-white/40 px-7 py-3.5 font-semibold text-white transition hover:bg-white hover:text-[#194572]"
+                  className="w-full rounded-full border border-white/40 px-7 py-3.5 text-center font-semibold text-white transition hover:bg-white hover:text-[#194572] sm:w-auto"
                 >
                   Create a free account
                 </Link>
