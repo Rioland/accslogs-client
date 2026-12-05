@@ -9,6 +9,7 @@ import {
 } from "iconsax-reactjs";
 import {
   Bitcoin,
+  Boxes,
   ChevronDown,
   Gift,
   Receipt,
@@ -48,6 +49,13 @@ const productItems: ProductItem[] = [
     description: "Real US numbers for verification codes",
     icon: Smartphone,
     href: "/sms-verify",
+    badge: "NEW",
+  },
+  {
+    label: "Bulk Accounts",
+    description: "Buy accounts in bulk, delivered instantly",
+    icon: Boxes,
+    href: "/bulk-accounts",
     badge: "NEW",
   },
   {

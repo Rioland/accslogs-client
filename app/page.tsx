@@ -9,6 +9,7 @@ import WarningModal from "./components/WarningModal";
 import PremiumAccountsHero from "./components/PremiumAccountsHero";
 import BillPaymentsSection from "./components/BillPaymentsSection";
 import TextVerifySection from "./components/TextVerifySection";
+import BulkAccountsSection from "./components/BulkAccountsSection";
 import FeatureCard from "./components/FeatureCard";
 import StepsSection from "./components/StepsSection";
 import TestimonialsSection from "./components/TestimonialsSection";
@@ -22,6 +23,7 @@ export default function Home() {
       <PremiumAccountsHero/>
       <BillPaymentsSection/>
       <TextVerifySection/>
+      <BulkAccountsSection/>
       <FeatureCard/>
       <StepsSection/>
       <TestimonialsSection/>

@@ -61,11 +61,14 @@ const TopCard: React.FC<AboutSectionProps> = () => {
               And with our new{" "}
               <span className="font-semibold text-[#F87D1F]">
                 bill payments
-              </span>{" "}
-              and{" "}
+              </span>
+              ,{" "}
               <span className="font-semibold text-[#F87D1F]">SMS Verify</span>{" "}
+              and{" "}
+              <span className="font-semibold text-[#F87D1F]">Bulk Accounts</span>{" "}
               services, that same wallet also covers your airtime, data,
-              electricity, cable TV, and real US numbers for verification codes.
+              electricity, cable TV, real US numbers for verification codes, and
+              accounts bought in bulk with instant delivery.
             </p>
 
             <p className="text-gray-700 leading-relaxed">
