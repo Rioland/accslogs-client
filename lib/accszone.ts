@@ -15,6 +15,7 @@
  */
 
 import { getSupabaseAdminClient, isMissingTableError } from "@/lib/supabaseServer";
+import { effectiveRate, type EffectiveRate, type RateFields } from "@/lib/fxRate";
 
 const BASE_URL =
   process.env.ACCSZONE_BASE_URL?.replace(/\/$/, "") || "https://accszone.com/api/v1";
@@ -381,7 +382,9 @@ export function getListing(slug: string) {
 
 export type BulkSettings = {
   enabled: boolean;
+  /** The rate prices actually use: the live rate in auto mode, else the manual one. */
   usd_ngn_rate: number;
+  rate_source: EffectiveRate["source"];
   markup_percent: number;
   flat_fee_ngn: number;
   min_price_ngn: number;
@@ -396,6 +399,7 @@ function envDefaults(): BulkSettings {
   return {
     enabled: true,
     usd_ngn_rate: num(process.env.ACCSZONE_USD_NGN_RATE, 1600) || 1600,
+    rate_source: "manual",
     markup_percent: num(process.env.ACCSZONE_MARKUP_PERCENT, 40),
     flat_fee_ngn: num(process.env.ACCSZONE_FLAT_FEE_NGN, 0),
     min_price_ngn: 0,
@@ -411,15 +415,19 @@ export async function getBulkSettings(opts: { fresh?: boolean } = {}): Promise<B
   }
   const fallback = envDefaults();
   try {
+    // select("*") on purpose: a column added by a later migration that hasn't
+    // been run yet must not make this fail and drop back to env defaults.
     const { data, error } = await getSupabaseAdminClient()
       .from("bulk_account_settings")
-      .select("enabled, usd_ngn_rate, markup_percent, flat_fee_ngn, min_price_ngn, hidden_category_ids")
+      .select("*")
       .eq("id", 1)
       .maybeSingle();
     if (error || !data) return fallback;
+    const rate = effectiveRate(data as RateFields, fallback.usd_ngn_rate);
     const value: BulkSettings = {
       enabled: Boolean(data.enabled),
-      usd_ngn_rate: Number(data.usd_ngn_rate) || fallback.usd_ngn_rate,
+      usd_ngn_rate: rate.rate,
+      rate_source: rate.source,
       markup_percent: Number(data.markup_percent) || 0,
       flat_fee_ngn: Number(data.flat_fee_ngn) || 0,
       min_price_ngn: Number(data.min_price_ngn) || 0,
