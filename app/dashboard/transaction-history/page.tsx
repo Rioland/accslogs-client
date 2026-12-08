@@ -16,12 +16,14 @@ import {
   Receipt,
   RefreshCw,
   Smartphone,
+  Download,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import Navbar1 from "../../components/Navbar1";
 import TopBar from "../../components/TopBar";
 import Footer from "../../components/Footer";
 import supabaseClient from "@/lib/supabaseClient";
+import { notifyFundsChanged } from "@/lib/fundsEvents";
 
 interface Deposit {
   id: string;
@@ -52,9 +54,21 @@ interface BillPayment {
   token: string | null;
   units: string | null;
   epins: Epin[];
+  /** Printable 10-card packs (VTU.ng ePIN orders). */
+  epin_packs?: EpinPack[];
   awaiting_delivery?: boolean;
   error_message: string | null;
   created_at: string;
+}
+
+interface EpinPack {
+  id: string | null;
+  network: string | null;
+  denomination: number | null;
+  pieces: number | null;
+  image?: string | null;
+  hasImage?: boolean;
+  hasDownload: boolean;
 }
 
 /** A verification or a rental — both are "a number you bought". */
@@ -134,6 +148,113 @@ function CopyableValue({
   );
 }
 
+/**
+ * Printable recharge-card packs. Images and files come from our API (the
+ * provider's links need our key), loaded when the details open.
+ */
+function EpinPacks({ payment }: { payment: BillPayment }) {
+  const packs = payment.epin_packs || [];
+  const [images, setImages] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const wantsImages = packs.some((p) => p.hasImage || p.image);
+
+  useEffect(() => {
+    if (!wantsImages) return;
+    let cancelled = false;
+    (async () => {
+      const {
+        data: { session },
+      } = await supabaseClient.auth.getSession();
+      if (!session) return;
+      const res = await fetch(`/api/bills/epins?request_id=${encodeURIComponent(payment.request_id)}`, {
+        headers: { Authorization: `Bearer ${session.access_token}` },
+      });
+      if (!res.ok || cancelled) return;
+      const data = await res.json();
+      const map: Record<string, string> = {};
+      (data.epin_packs || []).forEach((p: EpinPack, i: number) => {
+        if (p.image) map[p.id || String(i)] = p.image;
+      });
+      if (!cancelled) setImages(map);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [payment.request_id, wantsImages]);
+
+  const download = async (pack: EpinPack, index: number) => {
+    if (!pack.id) return;
+    setBusy(pack.id);
+    try {
+      const {
+        data: { session },
+      } = await supabaseClient.auth.getSession();
+      if (!session) return;
+      const res = await fetch(
+        `/api/bills/epins?request_id=${encodeURIComponent(payment.request_id)}&download=${encodeURIComponent(pack.id)}`,
+        { headers: { Authorization: `Bearer ${session.access_token}` } },
+      );
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.message || "Download failed");
+      }
+      const blob = await res.blob();
+      const name =
+        /filename="([^"]+)"/.exec(res.headers.get("content-disposition") || "")?.[1] ||
+        `recharge-pins-${index + 1}`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Download failed");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="space-y-2">
+      <p className="text-sm font-medium text-gray-900">
+        {packs.length} PIN pack{packs.length !== 1 ? "s" : ""}
+      </p>
+      {packs.map((p, i) => {
+        const img = p.image || images[p.id || String(i)];
+        return (
+          <div key={p.id || i} className="space-y-2 rounded-lg border border-gray-200 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-medium text-gray-500">
+                Pack {i + 1}
+                {p.denomination ? ` · ₦${p.denomination.toLocaleString()}` : ""}
+                {p.pieces ? ` × ${p.pieces} PINs` : ""}
+              </p>
+              {p.hasDownload && p.id && (
+                <button
+                  type="button"
+                  disabled={busy === p.id}
+                  onClick={() => void download(p, i)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-gray-300 px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                >
+                  <Download className="h-3 w-3" />
+                  {busy === p.id ? "Downloading..." : "Download"}
+                </button>
+              )}
+            </div>
+            {img ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={img} alt={`Recharge PIN pack ${i + 1}`} className="w-full rounded border border-gray-100" />
+            ) : p.hasImage ? (
+              <div className="h-24 animate-pulse rounded bg-gray-100" />
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export default function TransactionHistoryPage() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [deposits, setDeposits] = useState<Deposit[]>([]);
@@ -167,21 +288,35 @@ export default function TransactionHistoryPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || "Could not refresh");
 
+      const packs: EpinPack[] = data.epin_packs?.length ? data.epin_packs : payment.epin_packs || [];
+      const status: string = data.status || payment.status;
+      const token = data.token ?? payment.token;
+      const epins = data.epins?.length ? data.epins : payment.epins;
+      const owes =
+        (payment.product_type === "electricity" && payment.variation_id !== "postpaid") ||
+        payment.product_type === "epins";
       const updated: BillPayment = {
         ...payment,
-        token: data.token ?? payment.token,
+        status,
+        token,
         units: data.units ?? payment.units,
-        epins: data.epins?.length ? data.epins : payment.epins,
-        awaiting_delivery: !data.token && !data.epins?.length,
+        epins,
+        epin_packs: packs,
+        awaiting_delivery:
+          owes && status !== "refunded" && status !== "failed" && !token && !epins.length && !packs.length,
       };
 
       setDetails((d) => (d && d.id === payment.id ? updated : d));
       setBills((list) => list.map((x) => (x.id === payment.id ? updated : x)));
 
       if (!silent) {
-        if (data.token || data.epins?.length) toast.success("Details updated");
+        if (status === "refunded" || status === "failed") toast("This order failed and your wallet was refunded");
+        else if (data.token || data.epins?.length || data.epin_packs?.length || status === "completed")
+          toast.success("Details updated");
         else toast("Still processing — try again shortly");
       }
+      // A refund changes the wallet balance shown in the sidebar.
+      if (status !== payment.status) notifyFundsChanged();
     } catch (err) {
       if (!silent) {
         toast.error(err instanceof Error ? err.message : "Could not refresh");
@@ -263,7 +398,9 @@ export default function TransactionHistoryPage() {
   // Opening an order that never received its token/PIN silently asks the
   // provider again, so the common case resolves without the user doing anything.
   useEffect(() => {
-    if (details?.awaiting_delivery) void refreshOrder(details, true);
+    if (!details || !(details.awaiting_delivery || details.status === "processing" || details.status === "pending")) return;
+    const t = setTimeout(() => void refreshOrder(details, true), 0);
+    return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [details?.id]);
 
@@ -483,8 +620,9 @@ export default function TransactionHistoryPage() {
                   ) : (
                     <div className="space-y-3">
                       {bills.map((b) => {
+                        const packCount = b.epin_packs?.length || 0;
                         const hasDeliverable =
-                          !!b.token || b.epins.length > 0 || !!b.units;
+                          !!b.token || b.epins.length > 0 || !!b.units || packCount > 0;
                         return (
                           <div
                             key={b.id}
@@ -525,7 +663,9 @@ export default function TransactionHistoryPage() {
                                       <span className="inline-flex items-center rounded-full border border-green-200 bg-green-50 px-2 py-0.5 text-[11px] font-medium text-green-700">
                                         {b.epins.length > 0
                                           ? `${b.epins.length} PIN${b.epins.length !== 1 ? "s" : ""}`
-                                          : "Token available"}
+                                          : packCount > 0
+                                            ? `${packCount} PIN pack${packCount !== 1 ? "s" : ""}`
+                                            : "Token available"}
                                       </span>
                                     )}
                                   </div>
@@ -764,19 +904,24 @@ export default function TransactionHistoryPage() {
                 {details.status}
               </span>
 
-              {/* Nothing to copy yet — the provider was still processing. */}
+              {/* Still with the provider: an unfinished order, or a token/PIN not released yet. */}
               {!details.token &&
                 details.epins.length === 0 &&
-                details.awaiting_delivery && (
+                !details.epin_packs?.length &&
+                (details.awaiting_delivery ||
+                  details.status === "processing" ||
+                  details.status === "pending") && (
                   <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
                     <p className="text-sm font-medium text-amber-800">
                       {refreshing
                         ? "Checking with the provider..."
-                        : "Your token/PIN is not ready yet"}
+                        : details.status === "completed"
+                          ? "Your token/PIN is not ready yet"
+                          : "This order is still processing"}
                     </p>
                     <p className="mt-1 text-xs text-amber-700">
-                      The provider is still processing this order. Your payment
-                      is safe — check again in a moment.
+                      Your payment is safe. If the provider can&apos;t complete
+                      it, your wallet is refunded automatically.
                     </p>
                     <button
                       type="button"
@@ -859,6 +1004,10 @@ export default function TransactionHistoryPage() {
                 </div>
               )}
 
+              {details.epin_packs && details.epin_packs.length > 0 && (
+                <EpinPacks payment={details} />
+              )}
+
               <dl className="space-y-2 border-t border-gray-100 pt-3 text-sm">
                 <div className="flex items-start justify-between gap-3">
                   <dt className="shrink-0 text-gray-500">Reference</dt>
@@ -892,9 +1041,11 @@ export default function TransactionHistoryPage() {
 
               {!details.token &&
                 details.epins.length === 0 &&
+                !(details.epin_packs?.length) &&
                 !details.units &&
                 !details.error_message &&
-                !details.awaiting_delivery && (
+                !details.awaiting_delivery &&
+                details.status === "completed" && (
                   <p className="text-xs text-gray-500">
                     This purchase type has no token or PIN to copy.
                   </p>

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAuthedUser } from "@/lib/billsAuth";
 import { getSupabaseAdminClient, isMissingTableError } from "@/lib/supabaseServer";
-import { extractEpins } from "@/lib/ebills";
+import { extractEpinPacks, extractEpins } from "@/lib/vtung";
 
 export const runtime = "nodejs";
 
@@ -43,12 +43,20 @@ export async function GET(req: Request) {
         instruction: p.instruction ?? null,
       }));
 
-      // These product types owe the customer something to copy. If it is not
-      // stored yet the order was still processing when we bought it, and a
-      // requery can collect it.
+      // ePIN orders may deliver printable packs instead of individual codes.
+      // The pack image stays out of the list (it can be large); the details
+      // view loads it through requery.
+      const packs = extractEpinPacks(row.provider_response).map(({ image, ...p }) => ({
+        ...p,
+        hasImage: !!image,
+      }));
+
+      // These owe the customer something to copy. If it is not stored yet the
+      // order was still processing when we bought it, and a requery collects it.
       const owesDeliverable =
-        row.product_type === "electricity" || row.product_type === "epins";
-      const hasDeliverable = !!row.provider_token || epins.length > 0;
+        (row.product_type === "electricity" && row.variation_id !== "postpaid") ||
+        row.product_type === "epins";
+      const hasDeliverable = !!row.provider_token || epins.length > 0 || packs.length > 0;
       const awaitingDelivery =
         owesDeliverable &&
         !hasDeliverable &&
@@ -69,6 +77,7 @@ export async function GET(req: Request) {
         token: row.provider_token,
         units: row.provider_units,
         epins,
+        epin_packs: packs,
         awaiting_delivery: awaitingDelivery,
         error_message: row.error_message,
         created_at: row.created_at,

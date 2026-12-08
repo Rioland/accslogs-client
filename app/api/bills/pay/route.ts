@@ -1,380 +1,321 @@
+import { randomUUID } from "crypto";
 import { NextResponse } from "next/server";
 import { getAuthedUser } from "@/lib/billsAuth";
 import { getSupabaseAdminClient } from "@/lib/supabaseServer";
 import {
+  AIRTIME_MAX,
+  AIRTIME_MIN,
   BETTING_MAX_AMOUNT,
   BETTING_MIN_AMOUNT,
-  EPINS_MAX_QUANTITY,
-  EPINS_MIN_QUANTITY,
-  EPINS_NETWORKS,
-  EPINS_VALUES,
-  EbillsError,
-  EbillsProductType,
+  BILL_PRODUCTS,
+  ELECTRICITY_MIN,
+  EPIN_DENOMINATIONS,
+  EPIN_MAX_PACKS,
+  EPIN_PACK_SIZE,
+  TV_MAX_MONTHS,
+  normalizePhone,
+  toVtuSlug,
+  type BillProduct,
+} from "@/lib/billCatalog";
+import {
+  VtungError,
+  customerMessage,
+  extractElectricity,
+  extractEpinPacks,
   extractEpins,
-  extractProviderFields,
-  isProviderSuccess,
-  normalizeBettingServiceId,
-  purchaseAirtime,
-  purchaseBetting,
-  purchaseData,
-  purchaseElectricity,
-  purchaseEpins,
-  purchaseTv,
-} from "@/lib/ebills";
+  findPlan,
+  getTransaction,
+  isOperatorProblem,
+  purchase,
+  vtungConfigured,
+  type PurchaseRequest,
+  type VtuTransaction,
+} from "@/lib/vtung";
+import { applyVtuTransaction, type BillRow } from "@/lib/billSettle";
 
 export const runtime = "nodejs";
 
 type PayBody = {
-  product_type?: EbillsProductType;
+  product_type?: BillProduct;
   service_id?: string;
   customer_id?: string;
   phone?: string;
   variation_id?: string;
   amount?: number | string;
-  /** ePINs only: denomination and how many pins to buy. */
+  /** ePINs: denomination per card and number of 10-card packs. */
   value?: number | string;
   quantity?: number | string;
+  /** Cable TV: months (1–3). */
+  months?: number | string;
 };
 
-const SUPPORTED_PRODUCTS: EbillsProductType[] = [
-  "airtime",
-  "data",
-  "electricity",
-  "tv",
-  "betting",
-  "epins",
-];
-
-function makeRequestId(userId: string) {
-  const short = userId.replace(/-/g, "").slice(0, 12);
-  return `bp_${short}_${Date.now()}`.slice(0, 50);
-}
+const bad = (message: string, status = 400, extra: Record<string, unknown> = {}) =>
+  NextResponse.json({ message, ...extra }, { status });
 
 export async function POST(req: Request) {
-  let requestId: string | null = null;
+  // Netlify stops the function at 10s; everything is budgeted from here.
+  const started = Date.now();
+  const left = () => 9000 - (Date.now() - started);
   let debited = false;
 
   try {
     const { user, error } = await getAuthedUser(req);
     if (error || !user) return error!;
 
+    if (!vtungConfigured()) {
+      console.error("[bills/pay] VTUNG_API_KEY is not set");
+      return bad("Bill payments are temporarily unavailable. Please try again later.", 503);
+    }
+
     const body = (await req.json()) as PayBody;
-    const product_type = body.product_type;
-    const rawServiceId = String(body.service_id || "").trim();
-    const phone = String(body.phone || body.customer_id || "").trim();
-    const customer_id = String(body.customer_id || body.phone || "").trim();
-    const variation_id = body.variation_id
-      ? String(body.variation_id).trim()
-      : undefined;
-    let amountNum = Number(body.amount);
-
-    if (!product_type || !SUPPORTED_PRODUCTS.includes(product_type)) {
-      return NextResponse.json(
-        { message: `product_type must be one of: ${SUPPORTED_PRODUCTS.join(", ")}` },
-        { status: 400 },
-      );
-    }
-    if (!rawServiceId) {
-      return NextResponse.json({ message: "service_id is required" }, { status: 400 });
+    const product = body.product_type;
+    if (!product || !BILL_PRODUCTS.includes(product)) {
+      return bad(`product_type must be one of: ${BILL_PRODUCTS.join(", ")}`);
     }
 
-    // Betting service ids are case-sensitive upstream ("Bet9ja"); everything
-    // else expects lowercase. Lowercasing betting here silently 400s.
-    let service_id = rawServiceId.toLowerCase();
-    if (product_type === "betting") {
-      const canonical = normalizeBettingServiceId(rawServiceId);
-      if (!canonical) {
-        return NextResponse.json(
-          { message: `Unsupported betting provider: ${rawServiceId}` },
-          { status: 400 },
-        );
-      }
-      service_id = canonical;
-    }
+    const serviceId = String(body.service_id || "").trim();
+    const slug = toVtuSlug(product, serviceId);
+    if (!slug) return bad(`Unsupported provider: ${serviceId || "(none)"}`);
 
-    // ePINs are priced as denomination x quantity, so the wallet amount is
-    // derived rather than trusted from the client.
-    let epinsValue = 0;
-    let epinsQuantity = 0;
+    const customer = String(body.customer_id || body.phone || "").trim();
+    const variation = body.variation_id ? String(body.variation_id).trim() : "";
+    const clientAmount = Number(body.amount);
 
-    if (product_type === "betting") {
-      if (!customer_id) {
-        return NextResponse.json(
-          { message: "customer_id (betting account ID) is required" },
-          { status: 400 },
-        );
-      }
-      if (!Number.isFinite(amountNum) || amountNum < BETTING_MIN_AMOUNT || amountNum > BETTING_MAX_AMOUNT) {
-        return NextResponse.json(
-          {
-            message: `Amount must be between ₦${BETTING_MIN_AMOUNT.toLocaleString()} and ₦${BETTING_MAX_AMOUNT.toLocaleString()}`,
-          },
-          { status: 400 },
-        );
-      }
-    }
+    /* ---------------- validate and price, server-side ---------------- */
+    let request: PurchaseRequest;
+    let amount: number;
+    let customerId: string | null = customer;
+    let variationId: string | null = variation || null;
 
-    if (product_type === "epins") {
-      epinsValue = Number(body.value);
-      epinsQuantity = Number(body.quantity);
-
-      if (!(EPINS_NETWORKS as readonly string[]).includes(service_id)) {
-        return NextResponse.json(
-          { message: `service_id must be one of: ${EPINS_NETWORKS.join(", ")}` },
-          { status: 400 },
-        );
+    switch (product) {
+      case "airtime": {
+        const phone = normalizePhone(customer);
+        if (!phone) return bad("Enter a valid Nigerian phone number");
+        amount = Math.floor(clientAmount);
+        if (!Number.isFinite(amount) || amount < AIRTIME_MIN || amount > AIRTIME_MAX) {
+          return bad(`Amount must be between ₦${AIRTIME_MIN} and ₦${AIRTIME_MAX.toLocaleString()}`);
+        }
+        customerId = phone;
+        request = { kind: "airtime", network: slug, phone, amount };
+        break;
       }
-      if (!(EPINS_VALUES as readonly number[]).includes(epinsValue)) {
-        return NextResponse.json(
-          { message: `value must be one of: ${EPINS_VALUES.join(", ")}` },
-          { status: 400 },
-        );
+      case "data": {
+        const phone = slug === "smile" ? customer.replace(/\s/g, "") : normalizePhone(customer);
+        if (!phone || (slug === "smile" && !/^\+?\d{6,15}$/.test(phone))) {
+          return bad(slug === "smile" ? "Enter a valid Smile number" : "Enter a valid Nigerian phone number");
+        }
+        if (!variation) return bad("Select a data plan");
+        const plan = await findPlan("data", slug, variation);
+        if (!plan) return bad("That data plan is no longer available. Please pick another.", 409, { code: "plan_unavailable" });
+        amount = plan.amount;
+        if (Number.isFinite(clientAmount) && clientAmount > 0 && Math.abs(clientAmount - amount) > 0.009) {
+          return bad(`The price of this plan is now ₦${amount.toLocaleString()}. Please confirm and try again.`, 409, {
+            code: "price_changed",
+            price: amount,
+          });
+        }
+        customerId = phone;
+        request = { kind: "data", network: slug, phone, variation_code: plan.code };
+        break;
       }
-      if (
-        !Number.isInteger(epinsQuantity) ||
-        epinsQuantity < EPINS_MIN_QUANTITY ||
-        epinsQuantity > EPINS_MAX_QUANTITY
-      ) {
-        return NextResponse.json(
-          { message: `quantity must be a whole number between ${EPINS_MIN_QUANTITY} and ${EPINS_MAX_QUANTITY}` },
-          { status: 400 },
-        );
+      case "electricity": {
+        if (!/^\d{6,20}$/.test(customer)) return bad("Enter a valid meter number");
+        if (variation !== "prepaid" && variation !== "postpaid") return bad("Choose prepaid or postpaid");
+        amount = Math.floor(clientAmount);
+        if (!Number.isFinite(amount) || amount < ELECTRICITY_MIN) {
+          return bad(`The minimum electricity purchase is ₦${ELECTRICITY_MIN.toLocaleString()}`);
+        }
+        request = { kind: "electricity", disco_slug: slug, meter_number: customer, meter_type: variation, amount };
+        break;
       }
-      amountNum = epinsValue * epinsQuantity;
-    }
-
-    if (product_type === "airtime") {
-      if (!phone) {
-        return NextResponse.json({ message: "phone is required" }, { status: 400 });
+      case "tv": {
+        if (!/^\d{6,20}$/.test(customer)) return bad("Enter a valid smartcard / IUC number");
+        if (!variation) return bad("Select a package");
+        const months = Math.max(1, Math.min(TV_MAX_MONTHS, Math.floor(Number(body.months) || 1)));
+        const plan = await findPlan("tv", slug, variation);
+        if (!plan) return bad("That package is no longer available. Please pick another.", 409, { code: "plan_unavailable" });
+        amount = plan.amount * months;
+        if (Number.isFinite(clientAmount) && clientAmount > 0 && Math.abs(clientAmount - amount) > 0.009) {
+          return bad(`The price of this package is now ₦${plan.amount.toLocaleString()}. Please confirm and try again.`, 409, {
+            code: "price_changed",
+            price: plan.amount,
+          });
+        }
+        request = {
+          kind: "tv",
+          provider: slug,
+          smartcard_number: customer,
+          variation_code: plan.code,
+          amount,
+          quantity: months,
+        };
+        break;
       }
-      if (!amountNum || amountNum <= 0) {
-        return NextResponse.json({ message: "Valid amount is required" }, { status: 400 });
+      case "betting": {
+        if (!customer) return bad("Enter your betting account ID");
+        amount = Math.floor(clientAmount);
+        if (!Number.isFinite(amount) || amount < BETTING_MIN_AMOUNT || amount > BETTING_MAX_AMOUNT) {
+          return bad(
+            `Amount must be between ₦${BETTING_MIN_AMOUNT.toLocaleString()} and ₦${BETTING_MAX_AMOUNT.toLocaleString()}`,
+          );
+        }
+        request = { kind: "betting", provider: slug, account_id: customer, amount };
+        break;
       }
-    }
-
-    if (product_type === "data") {
-      if (!phone || !variation_id) {
-        return NextResponse.json(
-          { message: "phone and variation_id are required" },
-          { status: 400 },
-        );
-      }
-      if (!amountNum || amountNum <= 0) {
-        return NextResponse.json(
-          { message: "amount (plan price) is required" },
-          { status: 400 },
-        );
-      }
-    }
-
-    if (product_type === "electricity") {
-      if (!customer_id || !variation_id) {
-        return NextResponse.json(
-          { message: "customer_id and variation_id (prepaid/postpaid) are required" },
-          { status: 400 },
-        );
-      }
-      if (!amountNum || amountNum <= 0) {
-        return NextResponse.json({ message: "Valid amount is required" }, { status: 400 });
+      case "epins": {
+        const denomination = Number(body.value);
+        const packs = Number(body.quantity);
+        if (!(EPIN_DENOMINATIONS as readonly number[]).includes(denomination)) {
+          return bad(`Denomination must be one of: ${EPIN_DENOMINATIONS.join(", ")}`);
+        }
+        if (!Number.isInteger(packs) || packs < 1 || packs > EPIN_MAX_PACKS) {
+          return bad(`Choose between 1 and ${EPIN_MAX_PACKS} packs`);
+        }
+        amount = denomination * EPIN_PACK_SIZE * packs;
+        customerId = null; // ePINs are not bought for an account
+        variationId = `${denomination}x${packs}`;
+        request = { kind: "epins", network: slug, denomination, quantity: packs };
+        break;
       }
     }
 
-    if (product_type === "tv") {
-      if (!customer_id || !variation_id) {
-        return NextResponse.json(
-          { message: "customer_id and variation_id are required" },
-          { status: 400 },
-        );
-      }
-      if (!amountNum || amountNum <= 0) {
-        return NextResponse.json(
-          { message: "amount (package price) is required" },
-          { status: 400 },
-        );
-      }
-    }
-
-    const walletAmount = amountNum;
-    requestId = makeRequestId(user.id);
+    /* ---------------- debit the wallet ---------------- */
+    // The request_id doubles as VTU.ng's Idempotency-Key, so the order can always
+    // be found again even if the purchase call never answers.
+    const requestId = randomUUID();
     const admin = getSupabaseAdminClient();
 
-    const { data: debitResult, error: debitError } = await admin.rpc(
-      "bill_payment_debit",
-      {
-        p_user_id: user.id,
-        p_request_id: requestId,
-        p_product_type: product_type,
-        p_service_id: service_id,
-        p_customer_id:
-          product_type === "epins"
-            ? null // ePINs are not bought against a customer account
-            : product_type === "airtime" || product_type === "data"
-              ? phone
-              : customer_id,
-        p_variation_id:
-          product_type === "epins" ? String(epinsValue) : variation_id || null,
-        p_amount: walletAmount,
-      },
-    );
+    const { data: debit, error: debitError } = await admin.rpc("bill_payment_debit", {
+      p_user_id: user.id,
+      p_request_id: requestId,
+      p_product_type: product,
+      // Stored as the site sent it, so saved beneficiaries keep matching.
+      p_service_id: product === "betting" ? serviceId : serviceId.toLowerCase(),
+      p_customer_id: customerId,
+      p_variation_id: variationId,
+      p_amount: amount,
+    });
 
     if (debitError) {
       console.error("[bills/pay] debit rpc", debitError);
-      const isBadKey = /invalid api key/i.test(debitError.message || "");
-      return NextResponse.json(
-        {
-          message: isBadKey
-            ? "Server misconfigured: set SUPABASE_SERVICE_ROLE_KEY in your Vercel/Netlify project env (use the service_role secret, not the anon key), then redeploy."
-            : debitError.message?.includes("function")
-              ? "Bill payments are not set up yet. Run `supabase db push` to apply the bill_payments migration."
-              : debitError.message || "Failed to debit wallet",
-        },
-        { status: isBadKey ? 503 : 500 },
-      );
+      return bad(debitError.message || "Failed to debit wallet", 500);
     }
-
-    if (!debitResult?.success) {
-      return NextResponse.json(
-        { message: debitResult?.error || "Failed to debit wallet" },
-        { status: debitResult?.error === "Insufficient balance" ? 402 : 400 },
-      );
+    if (!debit?.success) {
+      return bad(debit?.error || "Failed to debit wallet", debit?.error === "Insufficient balance" ? 402 : 400);
     }
 
     debited = true;
+    const row: BillRow = {
+      id: debit.id,
+      request_id: requestId,
+      status: "processing",
+      product_type: product,
+      variation_id: variationId,
+      provider_order_id: null,
+      provider_token: null,
+      provider_units: null,
+      created_at: new Date().toISOString(),
+    };
 
-    let providerPayload: unknown;
+    const refund = async (message: string, payload: unknown) => {
+      const { error: rErr } = await admin.rpc("bill_payment_fail_and_refund", {
+        p_request_id: requestId,
+        p_error_message: message,
+        p_provider_response: (payload as Record<string, unknown>) ?? null,
+      });
+      if (rErr) console.error("[bills/pay] refund failed", requestId, rErr);
+    };
+
+    /* ---------------- buy ---------------- */
+    let tx: VtuTransaction | null = null;
     try {
-      if (product_type === "airtime") {
-        providerPayload = await purchaseAirtime({
-          request_id: requestId,
-          phone,
-          service_id,
-          amount: Math.floor(walletAmount),
-        });
-      } else if (product_type === "data") {
-        providerPayload = await purchaseData({
-          request_id: requestId,
-          phone,
-          service_id,
-          variation_id: variation_id!,
-        });
-      } else if (product_type === "electricity") {
-        providerPayload = await purchaseElectricity({
-          request_id: requestId,
-          customer_id,
-          service_id,
-          variation_id: variation_id!,
-          amount: Math.floor(walletAmount),
-        });
-      } else if (product_type === "betting") {
-        providerPayload = await purchaseBetting({
-          request_id: requestId,
-          customer_id,
-          service_id,
-          amount: Math.floor(walletAmount),
-        });
-      } else if (product_type === "epins") {
-        providerPayload = await purchaseEpins({
-          request_id: requestId,
-          service_id,
-          value: epinsValue,
-          quantity: epinsQuantity,
-        });
-      } else {
-        providerPayload = await purchaseTv({
-          request_id: requestId,
-          customer_id,
-          service_id,
-          variation_id: variation_id!,
-          amount: Math.floor(walletAmount),
-        });
+      tx = await purchase(request, requestId, Math.max(2000, left() - 1500));
+    } catch (err) {
+      if (!(err instanceof VtungError)) throw err;
+
+      if (isOperatorProblem(err)) {
+        console.error(`[bills/pay] VTU.ng needs attention: ${err.code} ${err.message}`);
       }
-    } catch (providerErr) {
-      const message =
-        providerErr instanceof EbillsError
-          ? providerErr.message
-          : "Provider request failed";
-      const payload =
-        providerErr instanceof EbillsError ? providerErr.payload : null;
 
-      await admin.rpc("bill_payment_fail_and_refund", {
-        p_request_id: requestId,
-        p_error_message: message,
-        p_provider_response: payload,
-      });
+      if (err.notCreated) {
+        await refund(err.message, err.payload);
+        const status = isOperatorProblem(err) || err.status >= 500 ? 503 : err.status === 429 ? 429 : 422;
+        return bad(`${customerMessage(err)} You have not been charged.`, status, { code: err.code });
+      }
 
-      return NextResponse.json(
-        { message, code: providerErr instanceof EbillsError ? providerErr.code : undefined },
-        {
-          status:
-            providerErr instanceof EbillsError &&
-            providerErr.status >= 400 &&
-            providerErr.status < 600
-              ? providerErr.status
-              : 502,
-        },
-      );
+      // Unknown outcome (timeout, gateway error, "already in progress"). Never
+      // refund on a guess: ask VTU.ng by our key if there is time, else leave it
+      // processing for requery, the webhook or the scheduled sweep.
+      console.warn(`[bills/pay] unclear outcome for ${requestId}: ${err.code || err.status} ${err.message}`);
+      if (left() > 2500) {
+        try {
+          tx = await getTransaction({ idempotencyKey: requestId }, left() - 1000);
+          if (!tx && err.code !== "idempotency_request_in_progress") {
+            await refund("The order never reached the provider", err.payload);
+            return bad(`${customerMessage(err)} You have not been charged.`, 503, { code: err.code });
+          }
+        } catch (lookupErr) {
+          console.warn("[bills/pay] lookup after unclear outcome failed", requestId, lookupErr);
+        }
+      }
+      if (!tx) {
+        return NextResponse.json(
+          {
+            success: true,
+            pending: true,
+            status: "processing",
+            request_id: requestId,
+            bill_payment_id: debit.id,
+            new_balance: debit.new_balance,
+            message: "Your order is processing. Check Transaction History in a few minutes.",
+          },
+          { status: 202 },
+        );
+      }
     }
 
-    if (!isProviderSuccess(providerPayload)) {
-      const message =
-        (providerPayload as { message?: string })?.message ||
-        "Provider did not confirm success";
-      await admin.rpc("bill_payment_fail_and_refund", {
-        p_request_id: requestId,
-        p_error_message: message,
-        p_provider_response: providerPayload,
+    /* ---------------- apply the result ---------------- */
+    const outcome = await applyVtuTransaction(admin, row, tx);
+
+    if (outcome === "refunded") {
+      return bad(`${tx.status === "cancelled" ? "The order was cancelled" : "The provider could not complete this order"}. You have not been charged.`, 502, {
+        code: tx.status,
+        refunded: true,
       });
-      return NextResponse.json({ message, data: providerPayload }, { status: 502 });
     }
 
-    const fields = extractProviderFields(providerPayload);
-    await admin.rpc("bill_payment_complete", {
-      p_request_id: requestId,
-      p_provider_order_id: fields.provider_order_id,
-      p_amount_charged: fields.amount_charged,
-      p_discount: fields.discount,
-      p_provider_token: fields.provider_token,
-      p_provider_units: fields.provider_units,
-      p_provider_response: providerPayload,
-    });
-
-    const epins = product_type === "epins" ? extractEpins(providerPayload) : [];
+    const { token, units } = extractElectricity(tx);
+    const epins = product === "epins" ? extractEpins(tx.raw) : [];
+    const epinPacks = product === "epins" ? extractEpinPacks(tx.raw) : [];
+    const pending = tx.status !== "completed";
 
     return NextResponse.json({
       success: true,
+      pending,
+      status: pending ? "processing" : "completed",
       request_id: requestId,
-      bill_payment_id: debitResult.id,
-      new_balance: debitResult.new_balance,
-      provider: providerPayload,
-      token: fields.provider_token,
-      units: fields.provider_units,
-      // Empty while the order is still processing-api; requery to collect them.
+      bill_payment_id: debit.id,
+      new_balance: debit.new_balance,
+      token,
+      units,
       epins,
-      epins_pending: product_type === "epins" && epins.length === 0,
+      epin_packs: epinPacks,
+      // PINs often come after the order completes; Transaction History collects them.
+      epins_pending: product === "epins" && epins.length === 0 && epinPacks.length === 0,
+      message: pending ? "Your order is processing. Check Transaction History in a few minutes." : undefined,
     });
   } catch (err) {
     console.error("[bills/pay]", err);
-
-    if (debited && requestId) {
-      try {
-        const admin = getSupabaseAdminClient();
-        await admin.rpc("bill_payment_fail_and_refund", {
-          p_request_id: requestId,
-          p_error_message: err instanceof Error ? err.message : "Unexpected error",
-          p_provider_response: null,
-        });
-      } catch (refundErr) {
-        console.error("[bills/pay] refund failed", refundErr);
+    if (!debited) {
+      // Failed before any money moved (e.g. the plan list could not be loaded).
+      if (err instanceof VtungError) {
+        if (isOperatorProblem(err)) console.error(`[bills/pay] VTU.ng needs attention: ${err.code} ${err.message}`);
+        return bad(customerMessage(err), 503, { code: err.code });
       }
+      return bad("Payment failed. You have not been charged.", 500);
     }
-
-    if (err instanceof EbillsError) {
-      return NextResponse.json(
-        { message: err.message, code: err.code },
-        { status: err.status >= 400 && err.status < 600 ? err.status : 502 },
-      );
-    }
-
-    return NextResponse.json({ message: "Payment failed" }, { status: 500 });
+    // After the debit the order stays processing; the sweep settles it with
+    // VTU.ng rather than refunding blind.
+    return bad("Your order is being checked. If it can't be completed, your wallet is refunded automatically.", 500);
   }
 }

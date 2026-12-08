@@ -38,10 +38,20 @@ import { BeneficiaryPicker, SaveBeneficiaryToggle } from "./BeneficiaryPicker";
 type TabKey = "airtime" | "data" | "electricity" | "tv" | "betting" | "epins";
 
 type Epin = {
-  amount?: string;
-  pin?: string;
-  serial?: string;
-  instruction?: string;
+  amount?: string | null;
+  pin?: string | null;
+  serial?: string | null;
+  instruction?: string | null;
+};
+
+/** A printable pack of 10 recharge cards, as VTU.ng delivers them. */
+type EpinPack = {
+  id: string | null;
+  network: string | null;
+  denomination: number | null;
+  pieces: number | null;
+  image: string | null;
+  hasDownload: boolean;
 };
 
 type Variation = {
@@ -69,7 +79,8 @@ const NETWORKS = [
   { id: "mtn", label: "MTN" },
   { id: "glo", label: "Glo" },
   { id: "airtel", label: "Airtel" },
-  { id: "9mobile", label: "9mobile" },
+  // 9mobile is now T2; the id stays "9mobile" so saved numbers keep working.
+  { id: "9mobile", label: "T2 (9mobile)" },
 ];
 
 const DATA_NETWORKS = [...NETWORKS, { id: "smile", label: "Smile" }];
@@ -93,11 +104,9 @@ const TV_PROVIDERS = [
   { id: "dstv", label: "DStv" },
   { id: "gotv", label: "GOtv" },
   { id: "startimes", label: "Startimes" },
-  { id: "showmax", label: "Showmax" },
 ];
 
-// Casing matters: eBills rejects a lowercased betting service_id.
-// LiveScoreBet is omitted — the biller is not provisioned upstream.
+// Display names; the server maps them to VTU.ng's slugs.
 const BETTING_PROVIDERS = [
   "1xBet",
   "BangBet",
@@ -107,6 +116,7 @@ const BETTING_PROVIDERS = [
   "BetLion",
   "BetWay",
   "CloudBet",
+  "LiveScoreBet",
   "MerryBet",
   "NaijaBet",
   "NairaBet",
@@ -121,8 +131,11 @@ const BETTING_MIN = 100;
 const BETTING_MAX = 100000;
 
 const EPIN_NETWORKS = NETWORKS;
-const EPIN_VALUES = [100, 200, 500];
-const EPIN_MAX_QTY = 40;
+const EPIN_VALUES = [100, 200, 500, 1000];
+/** ePINs are sold in packs of 10 cards, up to 5 packs per order. */
+const EPIN_PACK_SIZE = 10;
+const EPIN_MAX_PACKS = 5;
+const ELECTRICITY_MIN = 500;
 
 const TABS: { key: TabKey; label: string; icon: typeof Smartphone }[] = [
   { key: "airtime", label: "Airtime", icon: Smartphone },
@@ -152,9 +165,7 @@ const MAX_RECENT_CHIPS = 6;
 const GENERIC_VERIFIED = "Verified";
 
 function verifiedName(name: string | null) {
-  return name && name !== GENERIC_VERIFIED && !name.startsWith("Showmax")
-    ? name
-    : null;
+  return name && name !== GENERIC_VERIFIED ? name : null;
 }
 
 export default function PayBillsPage() {
@@ -205,6 +216,7 @@ export default function PayBillsPage() {
   const [epinValue, setEpinValue] = useState(100);
   const [epinQuantity, setEpinQuantity] = useState(1);
   const [lastEpins, setLastEpins] = useState<Epin[]>([]);
+  const [lastEpinPacks, setLastEpinPacks] = useState<EpinPack[]>([]);
   const [epinsPending, setEpinsPending] = useState(false);
 
   // Saved beneficiaries
@@ -222,7 +234,7 @@ export default function PayBillsPage() {
   const verifySeq = useRef(0);
 
   const epinTotal = useMemo(
-    () => epinValue * epinQuantity,
+    () => epinValue * EPIN_PACK_SIZE * epinQuantity,
     [epinValue, epinQuantity],
   );
 
@@ -420,6 +432,7 @@ export default function PayBillsPage() {
     setSubmitting(true);
     setLastToken(null);
     setLastEpins([]);
+    setLastEpinPacks([]);
     setEpinsPending(false);
     try {
       const res = await fetch("/api/bills/pay", {
@@ -432,14 +445,26 @@ export default function PayBillsPage() {
       });
       const json = await res.json();
       if (!res.ok) {
+        // The plan's price moved since the list loaded: show the new prices.
+        if (json.code === "price_changed" || json.code === "plan_unavailable") {
+          if (payload.product_type === "data") void loadDataPlans(String(payload.service_id));
+          if (payload.product_type === "tv") void loadTvPlans(String(payload.service_id));
+        }
         throw new Error(json.message || "Payment failed");
       }
 
-      toast.success("Payment successful");
+      if (json.pending) {
+        toast(json.message || "Your order is processing.", { icon: "⏳", duration: 6000 });
+      } else {
+        toast.success("Payment successful");
+      }
       notifyFundsChanged(json.new_balance);
       if (json.token) setLastToken(String(json.token));
       if (Array.isArray(json.epins) && json.epins.length) {
         setLastEpins(json.epins as Epin[]);
+      }
+      if (Array.isArray(json.epin_packs) && json.epin_packs.length) {
+        setLastEpinPacks(json.epin_packs as EpinPack[]);
       }
       if (json.epins_pending) {
         setEpinsPending(true);
@@ -498,6 +523,7 @@ export default function PayBillsPage() {
    * beneficiary is picked.
    */
   const runVerify = async (opts: {
+    productType: "electricity" | "tv" | "betting";
     customerId: string;
     serviceId: string;
     variationId?: string;
@@ -524,6 +550,7 @@ export default function PayBillsPage() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
+          product_type: opts.productType,
           customer_id: customerId,
           service_id: opts.serviceId,
           ...(opts.variationId ? { variation_id: opts.variationId } : {}),
@@ -548,6 +575,7 @@ export default function PayBillsPage() {
     silent = false,
   ) =>
     runVerify({
+      productType: "electricity",
       customerId: override?.customerId ?? meterNumber,
       serviceId: override?.serviceId ?? disco,
       variationId: override?.meterType ?? meterType,
@@ -587,17 +615,8 @@ export default function PayBillsPage() {
   ) => {
     const serviceId = override?.serviceId ?? tvProvider;
     const customerId = override?.customerId ?? smartcard;
-    if (serviceId === "showmax") {
-      if (!customerId.trim()) {
-        toast.error("Enter smartcard / IUC number");
-        return;
-      }
-      verifySeq.current++;
-      setVerifying(false);
-      setTvCustomerName("Showmax (no verify required)");
-      return;
-    }
     return runVerify({
+      productType: "tv",
       customerId,
       serviceId,
       emptyMessage: "Enter smartcard / IUC number",
@@ -613,7 +632,7 @@ export default function PayBillsPage() {
       toast.error("Select a package");
       return;
     }
-    if (!tvCustomerName && tvProvider !== "showmax") {
+    if (!tvCustomerName) {
       toast.error("Verify the smartcard first");
       return;
     }
@@ -640,6 +659,7 @@ export default function PayBillsPage() {
     silent = false,
   ) =>
     runVerify({
+      productType: "betting",
       customerId: override?.customerId ?? betAccountId,
       serviceId: override?.serviceId ?? betProvider,
       emptyMessage: "Enter your betting account ID",
@@ -1150,12 +1170,15 @@ export default function PayBillsPage() {
                     </label>
                     <input
                       type="number"
-                      min={100}
+                      min={ELECTRICITY_MIN}
                       className={inputClass}
                       value={elecAmount}
                       onChange={(e) => setElecAmount(e.target.value)}
                       required
                     />
+                    <p className="text-xs text-gray-500 mt-1">
+                      Minimum ₦{ELECTRICITY_MIN.toLocaleString()}. Some DisCos ask for more.
+                    </p>
                   </div>
                   {saveToggle}
                   <button
@@ -1384,12 +1407,12 @@ export default function PayBillsPage() {
                   </div>
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-1">
-                      Quantity
+                      Packs
                     </label>
                     <input
                       type="number"
                       min={1}
-                      max={EPIN_MAX_QTY}
+                      max={EPIN_MAX_PACKS}
                       step={1}
                       className={inputClass}
                       value={epinQuantity}
@@ -1397,14 +1420,15 @@ export default function PayBillsPage() {
                         setEpinQuantity(
                           Math.max(
                             1,
-                            Math.min(EPIN_MAX_QTY, Number(e.target.value) || 1),
+                            Math.min(EPIN_MAX_PACKS, Number(e.target.value) || 1),
                           ),
                         )
                       }
                       required
                     />
                     <p className="text-xs text-gray-500 mt-1">
-                      1 — {EPIN_MAX_QTY} pins per order
+                      Each pack has {EPIN_PACK_SIZE} PINs ({epinQuantity * EPIN_PACK_SIZE}{" "}
+                      PINs in total). Up to {EPIN_MAX_PACKS} packs per order.
                     </p>
                   </div>
                   <div className="rounded-lg bg-gray-50 border border-gray-200 px-4 py-3">
@@ -1467,6 +1491,37 @@ export default function PayBillsPage() {
                           )}
                         </div>
                       ))}
+                    </div>
+                  )}
+
+                  {lastEpinPacks.length > 0 && (
+                    <div className="space-y-3">
+                      <h3 className="text-sm font-semibold text-gray-900">
+                        Your PIN packs
+                      </h3>
+                      {lastEpinPacks.map((pack, i) => (
+                        <div
+                          key={pack.id || i}
+                          className="rounded-lg border border-gray-200 bg-white p-3 space-y-2"
+                        >
+                          <p className="text-xs font-medium text-gray-600">
+                            Pack {i + 1}
+                            {pack.denomination ? ` · ₦${pack.denomination.toLocaleString()}` : ""}
+                            {pack.pieces ? ` × ${pack.pieces}` : ""}
+                          </p>
+                          {pack.image && (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              src={pack.image}
+                              alt={`Recharge PIN pack ${i + 1}`}
+                              className="w-full rounded border border-gray-100"
+                            />
+                          )}
+                        </div>
+                      ))}
+                      <p className="text-xs text-gray-500">
+                        You can view and download these any time in Transaction History.
+                      </p>
                     </div>
                   )}
                 </form>
