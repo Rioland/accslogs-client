@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getAuthedUser } from "@/lib/billsAuth";
 import { getBulkSettings, getListing, htmlToText, toPublicListing } from "@/lib/accszone";
 import { catalogueError } from "../_shared";
+import { htmlToBlocks } from "@/lib/descriptionBlocks";
 
 export const runtime = "nodejs";
 
@@ -28,6 +29,8 @@ export async function GET(req: Request) {
       listing: {
         ...toPublicListing(l, settings),
         description: htmlToText(l.description),
+        // Structured, sanitised version for the product page to render nicely.
+        blocks: htmlToBlocks(l.description, { title: l.title }),
       },
       flat_fee_ngn: Math.ceil(settings.flat_fee_ngn),
     });
