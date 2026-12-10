@@ -11,17 +11,44 @@ import Footer from "../../components/Footer";
 import supabaseClient from "@/lib/supabaseClient";
 import toast from "react-hot-toast";
 
-const KORAPAY_PUBLIC_KEY =
-  process.env.NEXT_PUBLIC_KORAPAY_PUBLIC_KEY ||
-  process.env.KORAPAY_PUBLIC_KEY ||
-  "pk_live_tLyzjGeuw63zfKsQctoi8vKJdcT9MoVtvR84AM7W";
-
 export default function AddFundsPage() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [payAmount, setPayAmount] = useState<string>("");
   const [isPaying, setIsPaying] = useState(false);
   const [isKorapayReady, setIsKorapayReady] = useState(false);
+  // Loaded from the server at runtime, so the key in use is always the one
+  // currently set in the environment. There is deliberately no hard-coded
+  // fallback: an old key in the bundle is what made Korapay answer
+  // "invalid authorization key".
+  const [korapayKey, setKorapayKey] = useState<string | null>(null);
+  const [korapayConfigError, setKorapayConfigError] = useState<string | null>(null);
   const router = useRouter();
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/korapay/config", { cache: "no-store" });
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+        if (res.ok && typeof data.publicKey === "string") {
+          setKorapayKey(data.publicKey);
+          setKorapayConfigError(null);
+        } else {
+          setKorapayConfigError(
+            data.message || "Payments are temporarily unavailable. Please try again later.",
+          );
+        }
+      } catch {
+        if (!cancelled) {
+          setKorapayConfigError("Couldn't load payment settings. Please refresh and try again.");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Load Korapay Checkout Standard script for direct payments
   useEffect(() => {
@@ -51,8 +78,10 @@ export default function AddFundsPage() {
 
   const handleKorapayPay = async () => {
     try {
-      if (!KORAPAY_PUBLIC_KEY) {
-        toast.error("Payment configuration missing. Please try again later.");
+      if (!korapayKey) {
+        toast.error(
+          korapayConfigError || "Payment settings are still loading. Please try again in a moment.",
+        );
         return;
       }
 
@@ -90,7 +119,7 @@ export default function AddFundsPage() {
       const amountToCharge = Math.floor(amountNumber);
 
       (window as any).Korapay.initialize({
-        key: KORAPAY_PUBLIC_KEY,
+        key: korapayKey,
         reference,
         amount: amountToCharge,
         currency: "NGN",
@@ -103,22 +132,20 @@ export default function AddFundsPage() {
           userId: user.id,
           source: "checkout_standard",
         },
-        onSuccess: async function (data?: { amount?: string | number; reference?: string; status?: string }) {
+        onSuccess: async function () {
           // Fallback: webhook may not reach localhost - confirm deposit server-side
           try {
             const { data: { session } } = await supabaseClient.auth.getSession();
             if (session) {
+              // Only the reference is sent: the server asks Korapay for the
+              // amount and status rather than trusting the browser.
               await fetch("/api/confirm-deposit", {
                 method: "POST",
                 headers: {
                   "Content-Type": "application/json",
                   Authorization: `Bearer ${session.access_token}`,
                 },
-                body: JSON.stringify({
-                  reference,
-                  amount: data?.amount ?? amountToCharge,
-                  status: data?.status ?? "success",
-                }),
+                body: JSON.stringify({ reference }),
               });
             }
           } catch (e) {
@@ -378,6 +405,12 @@ export default function AddFundsPage() {
                 >
                   {isPaying ? "Initializing payment..." : "Pay with Korapay"}
                 </button>
+
+                {korapayConfigError && (
+                  <p className="text-sm text-red-600" role="alert">
+                    {korapayConfigError}
+                  </p>
+                )}
 
                 <p className="text-xs text-gray-500">
                   After a successful payment, your wallet balance and transaction history

@@ -1,150 +1,156 @@
 import { NextResponse } from "next/server";
+import { getAuthedUser } from "@/lib/billsAuth";
+import { getSupabaseAdminClient } from "@/lib/supabaseServer";
+import { KorapayApiError, verifyKorapayCharge } from "@/lib/korapayServer";
 
 export const runtime = "nodejs";
-import { createClient } from "@supabase/supabase-js";
-import { getSupabaseAdminClient } from "@/lib/supabaseServer";
 
 /**
- * Fallback for when Korapay webhook doesn't reach the server (e.g. localhost).
- * Called from client onSuccess - processes deposit if it doesn't exist yet.
+ * Fallback for when the Korapay webhook is slow or doesn't arrive: the Add
+ * Funds page calls this from the checkout's onSuccess.
+ *
+ * The wallet is credited only with what Korapay itself says was paid. The
+ * amount and status in the request body are ignored — previously they were
+ * trusted, which let any logged-in user credit their own wallet with any
+ * amount by calling this route directly, without paying.
  */
 export async function POST(req: Request) {
+  const { user, error: authError } = await getAuthedUser(req);
+  if (authError || !user) return authError!;
+
   try {
-    const body = await req.json();
-    const { reference, amount, status } = body as {
-      reference?: string;
-      amount?: number | string;
-      status?: string;
-    };
+    const body = (await req.json().catch(() => ({}))) as { reference?: string };
+    const reference = typeof body.reference === "string" ? body.reference.trim() : "";
 
-    if (!reference || !amount) {
+    if (!reference) {
       return NextResponse.json(
-        { status: "error", message: "Missing reference or amount" },
-        { status: 400 }
+        { status: "error", message: "Missing reference" },
+        { status: 400 },
       );
     }
 
-    const authHeader = req.headers.get("authorization");
-    const token = authHeader?.replace("Bearer ", "");
-    if (!token) {
-      return NextResponse.json(
-        { status: "error", message: "Unauthorized" },
-        { status: 401 }
-      );
-    }
-
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const supabaseAnon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-    if (!supabaseUrl || !supabaseAnon) {
-      return NextResponse.json(
-        { status: "error", message: "Server configuration error" },
-        { status: 500 }
-      );
-    }
-
-    const supabaseAuth = createClient(supabaseUrl, supabaseAnon);
-    const { data: { user }, error: userError } = await supabaseAuth.auth.getUser(token);
-    if (userError || !user) {
-      return NextResponse.json(
-        { status: "error", message: "Unauthorized" },
-        { status: 401 }
-      );
-    }
-
-    // Verify reference belongs to this user (format: user.id-timestamp)
+    // References are created as `<user id>-<timestamp>`; only the owner may
+    // confirm one.
     const uuidMatch = reference.match(
-      /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:-\d+)?$/i
+      /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:-\d+)?$/i,
     );
-    const refUserId = uuidMatch ? uuidMatch[1] : null;
-    if (!refUserId || refUserId !== user.id) {
+    if (!uuidMatch || uuidMatch[1].toLowerCase() !== user.id.toLowerCase()) {
       return NextResponse.json(
         { status: "error", message: "Reference does not match user" },
-        { status: 403 }
+        { status: 403 },
       );
     }
 
-    const amountNum = Number(amount);
-    if (Number.isNaN(amountNum) || amountNum <= 0) {
-      return NextResponse.json(
-        { status: "error", message: "Invalid amount" },
-        { status: 400 }
-      );
-    }
-
-    // Only process successful payments
-    if (status && status !== "success") {
-      return NextResponse.json(
-        { status: "ok", message: "Payment not successful, skipping" },
-        { status: 200 }
-      );
-    }
-
-    const supabase = getSupabaseAdminClient();
-
-    // Check if deposit already exists (webhook may have processed it)
-    const { data: existing } = await supabase
-      .from("deposits")
-      .select("id")
-      .eq("reference", reference)
-      .single();
-
-    if (existing) {
-      return NextResponse.json(
-        { status: "success", message: "Already processed" },
-        { status: 200 }
-      );
-    }
-
-    // Insert deposit and update balance
-    const { error: insertError } = await supabase.from("deposits").insert({
-      user_id: user.id,
-      amount: amountNum,
-      status: "successful",
-      reference,
-      korapay_data: {
-        source: "confirm_deposit_fallback",
-        confirmed_via: "onSuccess",
-      },
-    });
-
-    if (insertError) {
-      if (insertError.code === "23505") {
-        return NextResponse.json(
-          { status: "success", message: "Already processed" },
-          { status: 200 }
+    let charge;
+    try {
+      charge = await verifyKorapayCharge(reference);
+    } catch (err) {
+      if (err instanceof KorapayApiError && err.status === 401) {
+        console.error(
+          "[confirm-deposit] Korapay rejected KORAPAY_SECRET_KEY — check the key and its mode (live/test). Deposits can't be confirmed until this is fixed.",
+          err.message,
         );
+      } else {
+        console.error("[confirm-deposit] could not verify charge", reference, err);
       }
-      console.error("Confirm deposit insert error:", insertError);
+      // Not a failure of the payment: the webhook will still credit it.
+      return NextResponse.json(
+        {
+          status: "pending",
+          message:
+            "We couldn't confirm this payment with Korapay yet. Your balance will update automatically once Korapay confirms it.",
+        },
+        { status: 202 },
+      );
+    }
+
+    if (!charge) {
+      return NextResponse.json(
+        { status: "error", message: "Payment not found" },
+        { status: 404 },
+      );
+    }
+
+    if (charge.reference && charge.reference !== reference) {
+      console.error(
+        `[confirm-deposit] Korapay returned reference ${charge.reference} for ${reference}`,
+      );
+      return NextResponse.json(
+        { status: "error", message: "Payment does not match" },
+        { status: 409 },
+      );
+    }
+
+    if (charge.status !== "success") {
+      return NextResponse.json(
+        {
+          status: charge.status === "failed" ? "failed" : "pending",
+          message:
+            charge.status === "failed"
+              ? "Korapay reports this payment as failed."
+              : "Korapay hasn't completed this payment yet. Your balance will update once it does.",
+        },
+        { status: 200 },
+      );
+    }
+
+    if (charge.currency && charge.currency !== "NGN") {
+      console.error(
+        `[confirm-deposit] unexpected currency ${charge.currency} on ${reference}`,
+      );
+      return NextResponse.json(
+        { status: "error", message: "Unsupported currency" },
+        { status: 400 },
+      );
+    }
+
+    if (!Number.isFinite(charge.amount) || charge.amount <= 0) {
+      console.error(`[confirm-deposit] invalid amount from Korapay on ${reference}`, charge.raw);
+      return NextResponse.json(
+        { status: "error", message: "Invalid payment amount" },
+        { status: 400 },
+      );
+    }
+
+    // Inserts the deposit and credits the wallet in one transaction; a
+    // reference that was already credited (e.g. by the webhook) is a no-op.
+    const supabase = getSupabaseAdminClient();
+    const { data: result, error: rpcError } = await supabase.rpc(
+      "webhook_process_deposit",
+      {
+        p_user_id: user.id,
+        p_amount: charge.amount,
+        p_reference: reference,
+        p_status: "success",
+        p_korapay_data: { ...charge.raw, source: "confirm_deposit_verified" },
+      },
+    );
+
+    if (rpcError || !result?.success) {
+      console.error(
+        "[confirm-deposit] crediting failed",
+        reference,
+        rpcError?.message || result?.error,
+      );
       return NextResponse.json(
         { status: "error", message: "Failed to record deposit" },
-        { status: 500 }
+        { status: 500 },
       );
     }
 
-    // Update profile balance
-    const { data: profile, error: profileError } = await supabase
-      .from("profiles")
-      .select("id, funds")
-      .eq("id", user.id)
-      .single();
-
-    if (!profileError && profile) {
-      const newFunds = (Number(profile.funds) || 0) + amountNum;
-      await supabase
-        .from("profiles")
-        .update({ funds: newFunds })
-        .eq("id", user.id);
-    }
-
-    return NextResponse.json(
-      { status: "success", message: "Deposit confirmed and balance updated" },
-      { status: 200 }
-    );
+    const alreadyProcessed = result.message === "Already processed";
+    return NextResponse.json({
+      status: "success",
+      amount: charge.amount,
+      message: alreadyProcessed
+        ? "Already processed"
+        : "Deposit confirmed and balance updated",
+    });
   } catch (err) {
-    console.error("Confirm deposit error:", err);
+    console.error("[confirm-deposit]", err);
     return NextResponse.json(
       { status: "error", message: "Internal error" },
-      { status: 500 }
+      { status: 500 },
     );
   }
 }
