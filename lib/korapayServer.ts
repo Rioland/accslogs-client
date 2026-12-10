@@ -6,8 +6,22 @@
 
 import { getSupabaseAdminClient } from "./supabaseServer";
 
+/**
+ * Read an env var at request time. The name is passed in as a variable on
+ * purpose: Next.js inlines `process.env.NEXT_PUBLIC_*` at build time, so a key
+ * changed in Netlify would otherwise keep the old value until the next build.
+ * Also strips the usual copy-paste damage (spaces, wrapping quotes), which
+ * Korapay rejects as "invalid authorization key".
+ */
+function readEnv(name: string): string | null {
+  const raw = process.env[name];
+  if (!raw) return null;
+  const value = raw.trim().replace(/^['"]+|['"]+$/g, "").trim();
+  return value || null;
+}
+
 function requireEnv(name: string): string {
-  const value = process.env[name]?.trim();
+  const value = readEnv(name);
   if (!value) throw new Error(`Missing env: ${name}`);
   return value;
 }
@@ -15,6 +29,142 @@ function requireEnv(name: string): string {
 /** Read lazily so a missing variable fails on request, not at build time. */
 export function getKorapaySecretKey(): string {
   return requireEnv("KORAPAY_SECRET_KEY");
+}
+
+export type KorapayMode = "live" | "test";
+
+function keyMode(key: string): KorapayMode | null {
+  if (/^(pk|sk)_live_/.test(key)) return "live";
+  if (/^(pk|sk)_test_/.test(key)) return "test";
+  return null;
+}
+
+export type KorapayCheckoutConfig =
+  | { ok: true; publicKey: string; mode: KorapayMode }
+  | { ok: false; code: string; reason: string };
+
+/**
+ * The public key for Korapay Checkout, read at request time, plus the checks
+ * that stop a customer paying when we could not credit them afterwards:
+ *   - the checkout key must be a public key (never send anything else to a
+ *     browser — a secret key pasted into the wrong variable would leak);
+ *   - a secret key must exist, because confirming the payment needs it;
+ *   - both keys must be from the same mode. A live payment cannot be verified
+ *     with a test secret key (or vice versa), so the customer would be charged
+ *     and never credited.
+ */
+export function getKorapayCheckoutConfig(): KorapayCheckoutConfig {
+  const publicKey =
+    readEnv("NEXT_PUBLIC_KORAPAY_PUBLIC_KEY") ?? readEnv("KORAPAY_PUBLIC_KEY");
+  const secretKey = readEnv("KORAPAY_SECRET_KEY");
+
+  if (!publicKey) {
+    return {
+      ok: false,
+      code: "public_key_missing",
+      reason: "NEXT_PUBLIC_KORAPAY_PUBLIC_KEY is not set",
+    };
+  }
+  if (!publicKey.startsWith("pk_")) {
+    return {
+      ok: false,
+      code: "public_key_invalid",
+      reason:
+        "NEXT_PUBLIC_KORAPAY_PUBLIC_KEY is not a public key (it must start with pk_live_ or pk_test_)",
+    };
+  }
+  if (!secretKey) {
+    return {
+      ok: false,
+      code: "secret_key_missing",
+      reason: "KORAPAY_SECRET_KEY is not set",
+    };
+  }
+  if (!secretKey.startsWith("sk_")) {
+    return {
+      ok: false,
+      code: "secret_key_invalid",
+      reason:
+        "KORAPAY_SECRET_KEY is not a secret key (it must start with sk_live_ or sk_test_)",
+    };
+  }
+
+  const publicMode = keyMode(publicKey);
+  const secretMode = keyMode(secretKey);
+  if (publicMode && secretMode && publicMode !== secretMode) {
+    return {
+      ok: false,
+      code: "mode_mismatch",
+      reason: `the public key is a ${publicMode} key but the secret key is a ${secretMode} key`,
+    };
+  }
+
+  return { ok: true, publicKey, mode: publicMode ?? secretMode ?? "live" };
+}
+
+export class KorapayApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string | null,
+  ) {
+    super(message);
+    this.name = "KorapayApiError";
+  }
+}
+
+export type KorapayCharge = {
+  reference: string;
+  /** success | processing | pending | failed */
+  status: string;
+  amount: number;
+  currency: string;
+  raw: Record<string, unknown>;
+};
+
+/**
+ * Ask Korapay what actually happened to a charge. Returns null when Korapay
+ * has no charge with this reference. Throws KorapayApiError when Korapay can't
+ * be asked (bad key, IP not allowed, outage) so the caller never mistakes
+ * "couldn't check" for "not paid".
+ */
+export async function verifyKorapayCharge(
+  reference: string,
+): Promise<KorapayCharge | null> {
+  const response = await fetch(
+    `${KORAPAY_BASE_URL}/charges/${encodeURIComponent(reference)}`,
+    {
+      method: "GET",
+      headers: { Authorization: `Bearer ${getKorapaySecretKey()}` },
+      cache: "no-store",
+    },
+  );
+
+  const json = (await response.json().catch(() => null)) as {
+    status?: boolean;
+    message?: string;
+    error?: string;
+    data?: Record<string, unknown> | null;
+  } | null;
+
+  if (response.status === 404) return null;
+
+  if (!response.ok || !json?.status || !json.data) {
+    throw new KorapayApiError(
+      json?.message || `Korapay responded with HTTP ${response.status}`,
+      response.status,
+      json?.error ?? null,
+    );
+  }
+
+  const data = json.data;
+  return {
+    reference: String(data.reference ?? ""),
+    status: String(data.status ?? "").toLowerCase(),
+    amount: Number(data.amount),
+    currency: String(data.currency ?? "").toUpperCase(),
+    raw: data,
+  };
 }
 
 export const KORAPAY_BASE_URL =
